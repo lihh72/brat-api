@@ -1,133 +1,89 @@
-require('dotenv').config();
-
-const express = require('express');
-const morgan = require('morgan');
-const { chromium } = require('playwright');
-const path = require('path');
-const os = require('os');
-const axios = require('axios');
+import 'dotenv/config';
+import axios from 'axios';
+import express from 'express';
+import morgan from 'morgan';
+import { readFileSync } from 'node:fs';
+import os from 'node:os';
+import { chromium } from 'playwright';
+import { SIZE, VARIANTS, apiInfo, createRenderer, getOptions } from './render.mjs';
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const port = process.env.PORT || 3000;
+const font = readFileSync(new URL(
+  './site/www.bratgenerator.com/sites/g/files/g2000017981/files/2024-03/arial_narrow-webfont.bin',
+  import.meta.url,
+));
+const renderHtml = createRenderer(font);
+let browserPromise;
 
-app.use(morgan('common'));
-
-// Buat browser instance
-let browser;
-
-const launchBrowser = async () => {
-  browser = await chromium.launch(); // Browser headless
+function getBrowser() {
+  browserPromise ??= chromium.launch().then(browser => {
+    browser.once('disconnected', () => { browserPromise = undefined; });
+    return browser;
+  }, error => {
+    browserPromise = undefined;
+    throw error;
+  });
+  return browserPromise;
 }
-
-launchBrowser();
 
 async function fetchCount() {
   try {
-    return (await axios.get("https://api.counterapi.dev/v1/aqul/brat/up")).data?.count || 0
+    const response = await axios.get('https://api.counterapi.dev/v1/aqul/brat/up', { timeout: 3000 });
+    return response.data?.count || 0;
   } catch {
-    return 0
+    return 0;
   }
 }
 
-app.use('*', async (req, res) => {
-  const text = req.query.text
-  const background = req.query.background
-  const color = req.query.color
-  const hit = fetchCount()
-  if (!text) return res.status(200).json({
-    author: 'zennn08 (aqul)',
-    repository: {
-      github: 'https://github.com/zennn08/brat-api/'
-    },
-    hit: await hit,
-    message: "Parameter `text` diperlukan",
-    runtime: {
-      os: os.type(),
-      platform: os.platform(),
-      architecture: os.arch(),
-      cpuCount: os.cpus().length,
-      uptime: `${os.uptime()} seconds`,
-      memoryUsage: `${Math.round((os.totalmem() - os.freemem()) / 1024 / 1024)} MB used of ${Math.round(os.totalmem() / 1024 / 1024)} MB`
-    }
-  })
-  if (!browser) {
-    await launchBrowser();
+app.use(morgan('common'));
+app.use(async (req, res) => {
+  const options = getOptions(new URL(req.originalUrl, 'http://localhost').searchParams);
+  const hit = fetchCount();
+  if (!options.text) {
+    return res.json({
+      ...apiInfo,
+      hit: await hit,
+      runtime: {
+        os: os.type(),
+        platform: os.platform(),
+        architecture: os.arch(),
+        cpuCount: os.cpus().length,
+        uptime: `${os.uptime()} seconds`,
+        memoryUsage: `${Math.round((os.totalmem() - os.freemem()) / 1024 / 1024)} MB used of ${Math.round(os.totalmem() / 1024 / 1024)} MB`,
+      },
+    });
   }
-  const context = await browser.newContext({
-    viewport: {
-      width: 1536,
-      height: 695
+  if (!VARIANTS.includes(options.variant)) {
+    return res.status(400).json({ message: 'Varian tidak dikenal', variants: VARIANTS });
+  }
+
+  try {
+    const browser = await getBrowser();
+    const page = await browser.newPage({ viewport: { width: SIZE, height: SIZE } });
+    try {
+      await page.setContent(renderHtml(options), { timeout: 5000 });
+      await page.waitForSelector('#cover[data-ready]', { timeout: 5000 });
+      const image = await page.screenshot({ type: 'png', timeout: 5000 });
+      res.type('png').send(image);
+    } finally {
+      await page.close();
     }
+  } catch (error) {
+    console.error('Gagal membuat gambar', error);
+    if (!res.headersSent) res.status(500).json({ message: 'Gagal membuat gambar' });
+  }
+});
+
+const server = app.listen(port, () => {
+  console.log(`Server is running on port ${port}`);
+});
+
+function shutdown() {
+  server.close(async () => {
+    await browserPromise?.then(browser => browser.close()).catch(console.error);
   });
-  const page = await context.newPage();
+}
 
-  const filePath = path.join(__dirname, './site/index.html');
-
-  // Open https://www.bratgenerator.com/
-  await page.goto(`file://${filePath}`);
-
-  // Click on <div> #toggleButtonWhite
-  await page.click('#toggleButtonWhite');
-
-  // Click on <div> #textOverlay
-  await page.click('#textOverlay');
-
-  // Click on <input> #textInput
-  await page.click('#textInput');
-
-  // Fill "sas" on <input> #textInput
-  await page.fill('#textInput', text);
-
-  await page.evaluate((data) => {
-    if (data.background) {
-      $('.node__content.clearfix').css('background-color', data.background);
-    }
-    if (data.color) {
-      $('.textFitted').css('color', data.color);
-    }
-  }, { background, color });
-
-  const element = await page.$('#textOverlay');
-  const box = await element.boundingBox();
-
-  res.set('Content-Type', 'image/png');
-  res.end(await page.screenshot({
-    clip: {
-      x: box.x,
-      y: box.y,
-      width: 500,
-      height: 500
-    }
-  }));
-  await context.close();
-});
-
-app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
-});
-
-// Menangani penutupan server
-const closeBrowser = async () => {
-  if (browser) {
-    console.log('Closing browser...');
-    await browser.close();
-    console.log('Browser closed');
-  }
-};
-
-process.on('SIGINT', async () => {
-  console.log('SIGINT received');
-  await closeBrowser();
-  process.exit(0);
-});
-
-process.on('SIGTERM', async () => {
-  console.log('SIGTERM received');
-  await closeBrowser();
-  process.exit(0);
-});
-
-process.on('exit', async () => {
-  console.log('Process exiting');
-  await closeBrowser();
-});
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
